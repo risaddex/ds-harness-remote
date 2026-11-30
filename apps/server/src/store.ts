@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { accountDeviceDescriptorSchema, type AccountDeviceDescriptor } from '@dsh-remote/protocol'
 import { z } from 'zod'
@@ -27,12 +27,34 @@ function successor(token: string, nonce: string, deviceId: string) {
   return { accessToken: derive('access'), refreshToken: derive('refresh') }
 }
 
+export type StateFileProblem = 'empty' | 'invalid-json' | 'invalid-schema'
+
+/** The state file exists but cannot be used. Never carries file contents. */
+export class StateFileError extends Error {
+  constructor(readonly problem: StateFileProblem) { super(`STATE_UNREADABLE: ${problem}`) }
+}
+
+function loadState(file: string): z.infer<typeof stateSchema> | undefined {
+  let text: string
+  try { text = readFileSync(file, 'utf8') } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
+  }
+  if (text.trim() === '') throw new StateFileError('empty')
+  let value: unknown
+  try { value = JSON.parse(text) } catch { throw new StateFileError('invalid-json') }
+  const parsed = stateSchema.safeParse(value)
+  if (!parsed.success) throw new StateFileError('invalid-schema')
+  return parsed.data
+}
+
 /** Single-process store. Only token digests and public identities reach disk. */
 export class Store {
   private state: z.infer<typeof stateSchema>
   onInvalidate: (id: string) => void = () => {}
   constructor(private readonly file: string, readonly account: string, password: string) {
-    const previous = existsSync(file) ? stateSchema.parse(JSON.parse(readFileSync(file, 'utf8'))) : undefined
+    // A damaged file is never replaced: overwriting it would silently drop every device.
+    const previous = loadState(file)
     const salt = previous?.salt ?? secret()
     const verifier = scryptSync(password, salt, 32).toString('hex')
     this.state = previous ?? { version: 1, account, salt, verifier, devices: {}, tokens: {} }
@@ -41,11 +63,29 @@ export class Store {
     Object.assign(this.state, { account, verifier })
     this.save()
   }
+  /**
+   * Durable replace: the data reaches disk before the rename, and the rename is
+   * flushed with its directory. Without both, a crash or VM stop can leave a
+   * renamed but empty state.json.
+   */
   private save(): void {
-    mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 })
+    const dir = dirname(this.file)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
     const tmp = `${this.file}.tmp`
-    writeFileSync(tmp, JSON.stringify(this.state), { mode: 0o600 })
+    const fd = openSync(tmp, 'w', 0o600)
+    try {
+      writeFileSync(fd, JSON.stringify(this.state))
+      fsyncSync(fd)
+    } finally { closeSync(fd) }
     renameSync(tmp, this.file)
+    // The rename is the commit point: callers roll memory back only when save()
+    // throws, so a failed directory flush after it must not report a failed write.
+    // Windows cannot open a directory for fsync at all.
+    if (process.platform === 'win32') return
+    try {
+      const dirFd = openSync(dir, 'r')
+      try { fsyncSync(dirFd) } finally { closeSync(dirFd) }
+    } catch { /* best effort: the file contents are already flushed */ }
   }
   get(id: string): SavedDevice {
     const d = Object.hasOwn(this.state.devices, id) ? this.state.devices[id] : undefined

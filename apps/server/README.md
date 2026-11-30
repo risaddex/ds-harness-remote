@@ -63,6 +63,18 @@ If JS/CSS returns 403 with `AUTH_INVALID` in the JSON response, compare this set
 
 For protocol entry-resolution errors during Docker source builds, also inspect source permissions (`ls -ld packages/protocol packages/protocol/package.json`). The image normalizes read/directory-traversal permissions on published files and checks module loading as the final `node` user.
 
+### Server answers 503 `STATE_UNREADABLE`
+
+The Server writes `DSH_SERVER_DATA_FILE` (the `state.json` in the `server-data` volume) durably: it flushes the data before replacing the file. If that file is empty, is not valid JSON, or has an unexpected structure, the Server does not overwrite it, which would silently drop every registered device. It logs one error naming the problem and keeps listening. Every request, including `/healthz` and WebSocket upgrades, then returns 503 with `STATE_UNREADABLE`. Because the process stays up, Docker's restart policy does not loop; the container shows as unhealthy.
+
+To recover, stop the service and restore the file from a backup. Without a backup, move the file aside instead of deleting it, then start the service again. The Server creates an empty store, and every Host and Client must sign in again:
+
+```bash
+docker compose stop server
+docker compose run --rm --no-deps --entrypoint sh server -c 'mv /data/state.json /data/state.json.broken'
+docker compose up -d --no-build server
+```
+
 ## Local setup
 
 Requires Node.js 22 and pnpm 9.15.4. From the repository root:

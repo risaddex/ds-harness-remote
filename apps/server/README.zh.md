@@ -63,6 +63,18 @@ DSH_SERVER_PUBLIC_URL=https://remote.example.com
 
 源码 Docker 构建报 protocol 入口无法解析时，也检查文件权限（`ls -ld packages/protocol packages/protocol/package.json`）。镜像会规范化发布文件的读取/目录遍历权限，并在最终 `node` 用户下校验模块加载。
 
+### Server 返回 503 `STATE_UNREADABLE`
+
+Server 以持久方式写入 `DSH_SERVER_DATA_FILE`（`server-data` 数据卷中的 `state.json`）：先把数据刷到磁盘，再替换文件。若该文件为空、不是有效 JSON 或结构不符，Server 不会覆盖它，否则所有已注册设备会被静默清除。Server 输出一条说明问题的错误日志并继续监听，此后所有请求（包括 `/healthz` 与 WebSocket 升级）都返回 503 和 `STATE_UNREADABLE`。进程保持运行，因此 Docker 重启策略不会循环重启，容器显示为 unhealthy。
+
+恢复时先停止服务，从备份还原该文件。没有备份时，把文件改名移开而不是删除，再启动服务；Server 会新建空存储，所有 Host 和 Client 需要重新登录：
+
+```bash
+docker compose stop server
+docker compose run --rm --no-deps --entrypoint sh server -c 'mv /data/state.json /data/state.json.broken'
+docker compose up -d --no-build server
+```
+
 ## 本地启动
 
 需要 Node.js 22、pnpm 9.15.4。在仓库根目录执行：
